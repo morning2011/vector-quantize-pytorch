@@ -449,13 +449,19 @@ class Codebook(Module):
         self.affine_param_batch_decay = affine_param_batch_decay
         self.affine_param_codebook_decay = affine_param_codebook_decay
 
-        self.register_buffer('batch_mean', None)
-        self.register_buffer('batch_variance', None)
+        # affine stats are always registered as shaped buffers so the module
+        # signature never changes after first use and checkpoints load cleanly
+        # the `*_needs_init` flags tell whether the stats below hold valid values
+
+        self.register_buffer('batch_mean_needs_init', tensor(True))
+        self.register_buffer('batch_mean', torch.zeros(num_codebooks, 1, dim))
+        self.register_buffer('batch_variance_needs_init', tensor(True))
+        self.register_buffer('batch_variance', torch.zeros(num_codebooks, 1, dim))
 
         self.register_buffer('codebook_mean_needs_init', tensor(True))
-        self.register_buffer('codebook_mean', torch.empty(num_codebooks, 1, dim))
+        self.register_buffer('codebook_mean', torch.zeros(num_codebooks, 1, dim))
         self.register_buffer('codebook_variance_needs_init', tensor(True))
-        self.register_buffer('codebook_variance', torch.empty(num_codebooks, 1, dim))
+        self.register_buffer('codebook_variance', torch.zeros(num_codebooks, 1, dim))
 
     @torch.jit.ignore
     def init_embed_(self, data, mask = None):
@@ -490,22 +496,92 @@ class Codebook(Module):
     def update_with_decay(self, buffer_name, new_value, decay):
         old_value = getattr(self, buffer_name)
 
-        needs_init = getattr(self, buffer_name + "_needs_init", False)
+        needs_init_name = buffer_name + "_needs_init"
+        needs_init = getattr(self, needs_init_name, False)
 
-        if needs_init:
-            self.register_buffer(buffer_name + "_needs_init", tensor(False))
+        if not exists(old_value) or bool(needs_init):
+            needs_init_buffer = getattr(self, needs_init_name, None)
+            if exists(needs_init_buffer):
+                needs_init_buffer.data.copy_(tensor(False, device = new_value.device))
+            else:
+                self.register_buffer(needs_init_name, tensor(False, device = new_value.device))
 
-        if not exists(old_value) or needs_init:
-            self.register_buffer(buffer_name, new_value.detach())
+            old_value.data.copy_(new_value.detach())
 
             return
 
         value = old_value * decay + new_value.detach() * (1 - decay)
-        self.register_buffer(buffer_name, value)
+        old_value.data.copy_(value)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        # backwards compatibility with checkpoints saved before the affine stats
+        # were registered up-front (batch stats used to appear only after first use)
+
+        if getattr(self, 'affine_param', False):
+            needs_init_names = (
+                'batch_mean_needs_init',
+                'batch_variance_needs_init',
+                'codebook_mean_needs_init',
+                'codebook_variance_needs_init',
+            )
+
+            for name in needs_init_names:
+                key = prefix + name
+                if key not in state_dict:
+                    state_dict[key] = tensor(False)
+
+            stat_names = ('batch_mean', 'batch_variance')
+
+            for name in stat_names:
+                key = prefix + name
+                if key not in state_dict:
+                    # an older checkpoint from a quantizer that never saw a batch;
+                    # keep the fresh-instance meaning by marking these stats uninitialized
+                    state_dict[key] = torch.zeros_like(getattr(self, name))
+                    state_dict[prefix + name + '_needs_init'] = tensor(True)
+
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+    @torch.jit.ignore
+    def affine_stats_inited(self):
+        # all four affine statistics must hold valid, trained values
+        # before any affine normalization / denormalization can be applied
+        return all(
+            not bool(getattr(self, name))
+            for name in (
+                'batch_mean_needs_init',
+                'batch_variance_needs_init',
+                'codebook_mean_needs_init',
+                'codebook_variance_needs_init',
+            )
+        )
 
     @torch.jit.ignore
     def update_affine(self, data, embed, mask = None):
         assert self.affine_param
+
+        # affine stats are running statistics learned during training only;
+        # inference must leave them untouched so results are deterministic
+
+        if not self.training:
+            return
 
         var_fn = partial(torch.var, unbiased = False)
 
@@ -513,9 +589,8 @@ class Codebook(Module):
 
         embed = rearrange(embed, 'h ... d -> h (...) d')
 
-        if self.training:
-            self.update_with_decay('codebook_mean', reduce(embed, 'h n d -> h 1 d', 'mean'), self.affine_param_codebook_decay)
-            self.update_with_decay('codebook_variance', reduce(embed, 'h n d -> h 1 d', var_fn), self.affine_param_codebook_decay)
+        self.update_with_decay('codebook_mean', reduce(embed, 'h n d -> h 1 d', 'mean'), self.affine_param_codebook_decay)
+        self.update_with_decay('codebook_variance', reduce(embed, 'h n d -> h 1 d', var_fn), self.affine_param_codebook_decay)
 
         # prepare batch data, which depends on whether it has masking
 
@@ -631,7 +706,7 @@ class Codebook(Module):
         ema_update_weight: Tensor | Callable | None = None,
         accum_ema_update = False
     ):
-        if self.affine_param and exists(self.batch_mean):
+        if self.affine_param and self.affine_stats_inited():
             codebook_std = self.codebook_variance.clamp(min = 1e-5).sqrt()
             batch_std = self.batch_variance.clamp(min = 1e-5).sqrt()
             flatten = (flatten - self.batch_mean) * (codebook_std / batch_std) + self.codebook_mean
@@ -761,7 +836,7 @@ class Codebook(Module):
 
         # affine params
 
-        if self.affine_param and exists(self.batch_mean):
+        if self.affine_param and self.affine_stats_inited():
             codebook_std = self.codebook_variance.clamp(min = 1e-5).sqrt()
             batch_std = self.batch_variance.clamp(min = 1e-5).sqrt()
             embed = (embed - self.codebook_mean) * (batch_std / codebook_std) + self.batch_mean
