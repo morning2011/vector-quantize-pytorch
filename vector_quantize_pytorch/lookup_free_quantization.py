@@ -355,14 +355,23 @@ class LFQ(Module):
 
                 # whether to only use a fraction of probs, for reducing memory
 
-                input_for_entropy = original_input
+                if exists(mask) and mask.ndim == 2:
+                    # a per token mask (batch, seq) - gather the valid tokens, keeping the codebook axes intact
+                    # (indexing with a (b, n) mask gives a leading flat token axis)
 
-                if exists(mask):
                     input_for_entropy = original_input[mask]
+                elif exists(mask):
+                    # legacy per sample mask, applied over the leading axes as before
 
-                input_for_entropy = rearrange(input_for_entropy, 'b n ... -> (b n) ...')
+                    input_for_entropy = rearrange(original_input[mask], 'b n ... -> (b n) ...')
+                else:
+                    input_for_entropy = rearrange(original_input, 'b n ... -> (b n) ...')
 
-                if self.frac_per_sample_entropy < 1.:
+                if input_for_entropy.numel() == 0:
+                    # fully masked out, there is no entropy to speak of
+
+                    entropy_aux_loss = per_sample_entropy = codebook_entropy = self.zero
+                elif self.frac_per_sample_entropy < 1.:
                     # account for mask
 
                     num_tokens = input_for_entropy.size(0)
@@ -385,22 +394,23 @@ class LFQ(Module):
 
                     per_sample_probs = prob
 
-                # calculate per sample entropy
+                if input_for_entropy.numel() > 0:
+                    # calculate per sample entropy
 
-                per_sample_entropy = entropy(per_sample_probs).mean()
+                    per_sample_entropy = entropy(per_sample_probs).mean()
 
-                # distribution over all available tokens in the batch
+                    # distribution over all available tokens in the batch
 
-                avg_prob = reduce(per_sample_probs, '... c d -> c d', 'mean')
+                    avg_prob = reduce(per_sample_probs, '... c d -> c d', 'mean')
 
-                avg_prob = maybe_distributed_mean(avg_prob)
+                    avg_prob = maybe_distributed_mean(avg_prob)
 
-                codebook_entropy = entropy(avg_prob).mean()
+                    codebook_entropy = entropy(avg_prob).mean()
 
-                # 1. entropy will be nudged to be low for each code, to encourage the network to output confident predictions
-                # 2. codebook entropy will be nudged to be high, to encourage all codes to be uniformly used within the batch
+                    # 1. entropy will be nudged to be low for each code, to encourage the network to output confident predictions
+                    # 2. codebook entropy will be nudged to be high, to encourage all codes to be uniformly used within the batch
 
-                entropy_aux_loss = per_sample_entropy - self.diversity_gamma * codebook_entropy
+                    entropy_aux_loss = per_sample_entropy - self.diversity_gamma * codebook_entropy
             else:
                 # if not training, just return dummy 0
                 entropy_aux_loss = per_sample_entropy = codebook_entropy = self.zero
@@ -419,7 +429,10 @@ class LFQ(Module):
                 if exists(mask):
                     commit_loss = commit_loss[mask]
 
-                commit_loss = commit_loss.mean()
+                if commit_loss.numel() == 0:
+                    commit_loss = self.zero
+                else:
+                    commit_loss = commit_loss.mean()
             else:
                 commit_loss = self.zero
 

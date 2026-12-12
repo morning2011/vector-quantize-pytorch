@@ -604,12 +604,22 @@ class ResidualVQ(Module):
                 shared_layer.update_in_place_optimizer()
 
             all_codes_for_expire = rearrange(all_residuals, '... n l d -> ... (n l) d')
-            shared_layer.expire_codes_(all_codes_for_expire)
+
+            # the residuals from every layer were flattened together along the sequence axis
+            # so the mask has to be interleaved the same way
+
+            expire_mask = None
+
+            if exists(mask):
+                num_layers = all_residuals.shape[-2]
+                expire_mask = repeat(mask, 'b n -> b (n l)', l = num_layers)
+
+            shared_layer.expire_codes_(all_codes_for_expire, mask = expire_mask)
 
         # handle diveq
 
         if self.diveq:
-            quantized_out = directional_reparam(x, quantized_out)
+            quantized_out = directional_reparam(x, quantized_out, mask = mask)
 
         # project out, if needed
 

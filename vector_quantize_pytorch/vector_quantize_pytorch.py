@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Callable
 
+import inspect
 from math import sqrt
 from functools import partial, cache
 from collections import namedtuple
@@ -111,6 +112,17 @@ def lens_to_mask(lens, max_length):
     seq = torch.arange(max_length, device = lens.device)
     return seq < lens[:, None]
 
+def safe_masked_mean(t, mask):
+    """
+    mean of `t` over the positions selected by boolean `mask`, which covers the leading axes of `t`
+    returns 0 when nothing is selected, instead of nan
+    """
+
+    if not mask.any():
+        return t.sum() * 0.
+
+    return t[mask].mean()
+
 def uniform_init(*shape):
     t = torch.empty(shape)
     nn.init.kaiming_uniform_(t)
@@ -127,12 +139,21 @@ def gumbel_sample(
     straight_through = False,
     dim = -1,
     training = True,
-    topk = None
+    topk = None,
+    mask = None
 ):
     dtype, size = logits.dtype, logits.shape[dim]
 
     if training and stochastic and temperature > 0:
-        sampling_logits = (logits / temperature) + gumbel_noise(logits)
+        if exists(mask):
+            # only sample noise for the valid tokens, keeping the noise for a given valid token independent of padding
+            # the mask follows the leading axes of the logits, i.e. (..., n) against logits of shape (..., n, c)
+
+            noise = torch.zeros_like(logits)
+            noise[mask] = gumbel_noise(logits[mask])
+            sampling_logits = (logits / temperature) + noise
+        else:
+            sampling_logits = (logits / temperature) + gumbel_noise(logits)
     else:
         sampling_logits = logits
 
@@ -318,11 +339,20 @@ def rotate_to(src, tgt):
 # directional reparameterization (DiVeQ) method to learn the codebook
 # figure 1. https://openreview.net/forum?id=KRVnpTbx7R
 
-def directional_reparam(src, tgt, noise_variance = 5e-3):
+def directional_reparam(src, tgt, noise_variance = 5e-3, mask = None):
     error_dir = tgt - src
     error_dir_norm = error_dir.norm(dim = -1, keepdim = True)
 
-    noised_dir = error_dir + sqrt(noise_variance) * torch.randn_like(error_dir)
+    if exists(mask):
+        # only draw noise for the valid tokens, so that the noise a valid token receives
+        # does not depend on how much padding is present in the batch
+
+        noise = torch.zeros_like(error_dir)
+        noise[mask] = torch.randn_like(error_dir[mask])
+    else:
+        noise = torch.randn_like(error_dir)
+
+    noised_dir = error_dir + sqrt(noise_variance) * noise
     unit_noised_dir = l2norm(noised_dir).detach()
 
     return src + unit_noised_dir * error_dir_norm
@@ -410,6 +440,18 @@ class Codebook(Module):
 
         assert callable(gumbel_sample)
         self.gumbel_sample = gumbel_sample
+
+        # whether the sampling function knows how to avoid drawing noise for masked out tokens
+        # (custom sampling functions may not accept a `mask` keyword)
+
+        try:
+            sample_parameters = inspect.signature(gumbel_sample).parameters
+            self.gumbel_sample_accepts_mask = 'mask' in sample_parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in sample_parameters.values()
+            )
+        except (TypeError, ValueError):
+            self.gumbel_sample_accepts_mask = False
+
         self.sample_codebook_temp = sample_codebook_temp
 
         self.use_ddp = use_ddp
@@ -787,7 +829,12 @@ class Codebook(Module):
 
         # sample or argmax depending on temperature
 
-        embed_ind, embed_onehot = self.gumbel_sample(dist, dim = -1, topk = topk, temperature = sample_codebook_temp, training = self.training)
+        sample_kwargs = dict(dim = -1, topk = topk, temperature = sample_codebook_temp, training = self.training)
+
+        if self.gumbel_sample_accepts_mask:
+            sample_kwargs.update(mask = mask)
+
+        embed_ind, embed_onehot = self.gumbel_sample(dist, **sample_kwargs)
 
         embed_ind = unpack_one(embed_ind, 'h * k' if is_topk else 'h *')
 
@@ -1094,10 +1141,53 @@ class VectorQuantize(Module):
         ein_rhs_eq = 'h b n d' if self.separate_codebook_per_head else '1 (b h) n d'
         return rearrange(x, f'b n (h d) -> {ein_rhs_eq}', h = self.heads)
 
-    def expire_codes_(self, x):
+    def expand_mask_for_heads(self, mask, t):
+        """
+        expand a `(batch, seq)` validity mask to the leading axes of a possibly multi-headed tensor of shape `(h, b, n, ...)`,
+        so that the mask can be used for boolean indexing of the token axis
+        """
+
+        if self.heads == 1:
+            return rearrange(mask, 'b n -> 1 b n')
+
+        if self.separate_codebook_per_head:
+            return repeat(mask, 'b n -> h b n', h = t.shape[0])
+
+        return repeat(mask, 'b n -> 1 (b h) n', h = self.heads)
+
+    def mask_for_heads(self, mask, t):
+        """
+        expand a `(batch, seq)` validity mask to the leading axes of a possibly multi-headed tensor, matching `t`'s leading shape
+        """
+
+        if self.heads == 1:
+            expanded = mask
+        elif self.separate_codebook_per_head:
+            expanded = repeat(mask, 'b n -> h b n', h = t.shape[0])
+        else:
+            expanded = repeat(mask, 'b n -> 1 (b h) n', h = self.heads)
+
+        # broadcast over any additional axes, e.g. the topk axis
+
+        while expanded.ndim < (t.ndim - 1):
+            expanded = expanded.unsqueeze(-1)
+
+        return expanded.broadcast_to(t.shape[:-1])
+
+    def expire_codes_(self, x, mask = None):
         x = self._codebook.transform_input(x)
         x = self.maybe_split_heads_from_input(x)
-        self._codebook.expire_codes_(x)
+
+        # the codebook level expiry consumes one flattened mask per codebook
+        # for a single codebook the batch axis is the leading axis of the residuals, so the mask already lines up
+
+        if exists(mask):
+            if self.heads > 1 and self.separate_codebook_per_head:
+                mask = repeat(mask, 'b n -> h (b n)', h = self.heads)
+            elif self.heads > 1:
+                mask = repeat(mask, 'b n -> 1 (b h n)', h = self.heads)
+
+        self._codebook.expire_codes_(x, seq_mask = mask)
 
     def update_indices(self, x, indices, mask = None):
         if self.accept_image_fmap:
@@ -1173,8 +1263,13 @@ class VectorQuantize(Module):
 
         assert not (exists(mask) and exists(lens))
 
+        # the sequence axis is the last one for channel first (1d) inputs, and the second one otherwise
+
+        need_transpose = not self.channel_last and not self.accept_image_fmap and not self.accept_3d_fmap and x.ndim == 3
+
         if exists(lens):
-            mask = lens_to_mask(lens, x.shape[1])
+            sequence_dim = -1 if need_transpose else 1
+            mask = lens_to_mask(lens, x.shape[sequence_dim])
 
         # handle one token given
 
@@ -1186,7 +1281,6 @@ class VectorQuantize(Module):
 
         shape, dtype, device, heads, is_multiheaded, codebook_size, return_loss = x.shape, x.dtype, x.device, self.heads, self.heads > 1, self.codebook_size, exists(indices)
 
-        need_transpose = not self.channel_last and not self.accept_image_fmap and not self.accept_3d_fmap and not only_one
         should_inplace_optimize = exists(self.in_place_codebook_optimizer)
 
         # rearrange inputs
@@ -1283,7 +1377,8 @@ class VectorQuantize(Module):
                 if self.rotation_trick:
                     quantize = rotate_to(x, quantize)
                 elif self.directional_reparam:
-                    quantize = directional_reparam(x, quantize, self.directional_reparam_variance)
+                    reparam_mask = self.mask_for_heads(mask, x) if exists(mask) else None
+                    quantize = directional_reparam(x, quantize, self.directional_reparam_variance, mask = reparam_mask)
                 else:
                     # standard STE to get gradients through VQ layer.
                     quantize = straight_through(x, quantize)
@@ -1306,10 +1401,15 @@ class VectorQuantize(Module):
             ce_loss = F.cross_entropy(
                 rearrange(distances, dist_einops_eq, b = shape[0]),
                 codes,
-                ignore_index = -1
+                ignore_index = -1,
+                reduction = 'none'
             )
 
-            return ce_loss
+            # average only over the non-ignored targets, so that a fully masked out batch yields zero instead of nan
+
+            valid = codes != -1
+
+            return safe_masked_mean(ce_loss, valid)
 
         # if returning cross entropy loss on codes that were passed in
 
@@ -1354,8 +1454,25 @@ class VectorQuantize(Module):
 
             if self.has_codebook_diversity_loss:
                 prob = (distances * self.codebook_diversity_temperature).softmax(dim = -1)
-                avg_prob = reduce(prob, '... n l -> n l', 'mean')
-                codebook_diversity_loss = -entropy(avg_prob).mean()
+
+                if exists(mask):
+                    # only average over the valid tokens, so that padding does not skew the codebook usage distribution
+                    # positions that are fully padding are dropped entirely, so that the loss matches the unpadded computation
+
+                    diversity_mask = self.expand_mask_for_heads(mask, prob)
+
+                    prob = einx.where('h b n, h b n l, -> h b n l', diversity_mask, prob, 0.)
+                    num_valid_per_pos = reduce(diversity_mask.float(), 'h b n -> n', 'sum')
+
+                    avg_prob = reduce(prob, 'h b n l -> n l', 'sum') / rearrange(num_valid_per_pos.clamp(min = 1.), 'n -> n 1')
+
+                    per_pos_entropy = entropy(avg_prob)
+                    any_valid_pos = num_valid_per_pos > 0
+
+                    codebook_diversity_loss = -safe_masked_mean(per_pos_entropy, any_valid_pos)
+                else:
+                    avg_prob = reduce(prob, '... n l -> n l', 'mean')
+                    codebook_diversity_loss = -entropy(avg_prob).mean()
 
                 loss = loss + codebook_diversity_loss * self.codebook_diversity_loss_weight
 
@@ -1381,13 +1498,16 @@ class VectorQuantize(Module):
 
                     elif exists(mask):
                         # with variable lengthed sequences
-                        commit_loss = F.mse_loss(commit_quantize, orig_input, reduction = 'none')
+                        # the commitment loss must be calculated in the same space as the (maybe projected / multi-headed) quantized codes
+                        # and only over the valid tokens
+
+                        commit_loss = F.mse_loss(commit_quantize, x, reduction = 'none')
 
                         loss_mask = mask
                         if is_multiheaded:
                             loss_mask = repeat(loss_mask, 'b n -> c (b h) n', c = commit_loss.shape[0], h = commit_loss.shape[1] // mask.shape[0])
 
-                        commit_loss = commit_loss[loss_mask].mean()
+                        commit_loss = safe_masked_mean(commit_loss, loss_mask)
                     else:
                         commit_loss = F.mse_loss(commit_quantize, x)
 
@@ -1400,7 +1520,18 @@ class VectorQuantize(Module):
 
                 if self.orthogonal_reg_active_codes_only:
                     assert not (is_multiheaded and self.separate_codebook_per_head), 'orthogonal regularization for only active codes not compatible with multi-headed with separate codebooks yet'
-                    unique_code_ids = torch.unique(embed_ind)
+
+                    active_indices = embed_ind
+
+                    if exists(mask):
+                        # only consider codes that were actually used by valid tokens
+
+                        if is_multiheaded:
+                            active_indices = active_indices[repeat(mask, 'b n -> b n h', h = heads)]
+                        else:
+                            active_indices = active_indices[mask]
+
+                    unique_code_ids = torch.unique(active_indices)
                     codebook = codebook[:, unique_code_ids]
 
                 num_codes = codebook.shape[-2]
@@ -1415,6 +1546,10 @@ class VectorQuantize(Module):
         # reshape the topk loss to have the same shape as the embedding indices, if it is a per token loss
 
         if is_topk and loss.ndim > 1:
+            if exists(mask):
+                # scalar auxiliary losses were broadcast over every token - padded positions must not carry any loss
+                loss = einx.where('b n, b n ... k, -> b n ... k', mask, loss, 0.)
+
             if only_one:
                 loss = rearrange(loss, 'b 1 ... -> b ...')
 
