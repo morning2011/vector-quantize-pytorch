@@ -12,13 +12,13 @@ from collections import namedtuple
 from contextlib import nullcontext
 
 import torch.distributed as dist
-from torch.distributed import nn as dist_nn
 
 import torch
 from torch import nn, einsum
 import torch.nn.functional as F
 from torch.nn import Module
 from torch.amp import autocast
+from torch.autograd import Function
 
 from einops import rearrange, reduce, pack, unpack
 
@@ -34,13 +34,69 @@ LossBreakdown = namedtuple('LossBreakdown', ['per_sample_entropy', 'batch_entrop
 def is_distributed():
     return dist.is_initialized() and dist.get_world_size() > 1
 
-def maybe_distributed_mean(t):
-    if not is_distributed():
-        return t
+class _DistributedWeightedMean(Function):
+    @staticmethod
+    def forward(ctx, value, num_values):
+        world_size = dist.get_world_size()
+        ctx.world_size = world_size
 
-    dist_nn.all_reduce(t)
-    t = t / dist.get_world_size()
-    return t
+        # fixed-shape collectives: shapes are independent of how many valid
+        # tokens each rank holds, so uneven (and even empty) shards never
+        # break the communication
+
+        value_sum = value.clone()
+        dist.all_reduce(value_sum)
+
+        total_num_values = torch.as_tensor(
+            float(num_values),
+            device = value.device,
+            dtype = value.dtype
+        )
+        dist.all_reduce(total_num_values)
+
+        ctx.save_for_backward(total_num_values)
+
+        # every rank gets the global, token-weighted mean (factor 1 / N)
+
+        return value_sum / total_num_values.clamp(min = 1.)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (total_num_values,) = ctx.saved_tensors
+
+        # No cross-rank communication here: only this rank's local `value`
+        # feeds the graph, so the upstream gradient is scaled by the same
+        # global 1 / N factor and by the world size. The world-size factor is
+        # what makes a data-parallel reducer (which averages parameter
+        # gradients across ranks) reproduce the single-process gradient
+        # exactly, regardless of how the tokens are split into shards.
+
+        grad = grad_output * (
+            ctx.world_size / total_num_values.clamp(min = 1.)
+        )
+
+        return grad, None
+
+def maybe_distributed_weighted_mean(value, num_values):
+    """
+    Global, token-weighted mean.
+
+    `value` is a local sum over `num_values` valid observations (e.g. the sum
+    of per-token softmax probabilities over the tokens of this shard). Ranks
+    may hold different numbers of valid observations, so an unweighted
+    all-reduce divided by world size would neither match the single-process
+    distribution nor weight shards by their number of tokens. Both quantities
+    are summed across ranks with fixed-shape collectives (independent of shard
+    sizes) and the summed value is divided by the total number of
+    observations. Empty shards (num_values == 0) contribute nothing instead of
+    poisoning the reduction with NaNs.
+    """
+    if not is_distributed():
+        if num_values > 0:
+            return value / num_values
+        return value
+
+    return _DistributedWeightedMean.apply(value, num_values)
 
 # helper functions
 
@@ -387,13 +443,30 @@ class LFQ(Module):
 
                 # calculate per sample entropy
 
-                per_sample_entropy = entropy(per_sample_probs).mean()
+                num_valid_tokens = per_sample_probs.size(0)
+
+                per_sample_entropy_sum = entropy(per_sample_probs).sum()
+
+                # global mean across all ranks, weighted by each rank's number
+                # of valid tokens, so every rank reports the same value a
+                # single-process run over the combined tokens would compute
+
+                per_sample_entropy = maybe_distributed_weighted_mean(
+                    per_sample_entropy_sum,
+                    num_valid_tokens
+                )
 
                 # distribution over all available tokens in the batch
+                # sum locally first, then all-reduce the sums and divide by the
+                # global valid token count, so uneven shards are weighted by
+                # their number of tokens instead of being treated as equal
 
-                avg_prob = reduce(per_sample_probs, '... c d -> c d', 'mean')
+                avg_prob_sum = reduce(per_sample_probs, '... c d -> c d', 'sum')
 
-                avg_prob = maybe_distributed_mean(avg_prob)
+                avg_prob = maybe_distributed_weighted_mean(
+                    avg_prob_sum,
+                    num_valid_tokens
+                )
 
                 codebook_entropy = entropy(avg_prob).mean()
 
